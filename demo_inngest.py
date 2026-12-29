@@ -1,17 +1,21 @@
 """Reproduce silent memo output-swapping and post-write step replay on real inngest 0.5.21: python demo_inngest.py
 
-Runs directly on the official `inngest` Python SDK (`inngest.experimental.mocked.trigger` and `inngest.Middleware`).
-No external network calls or API keys are required.
+Runs on the official `inngest` Python SDK: `inngest.experimental.mocked.trigger` for the replay order, and the request
+handler from `inngest.digital_ocean.serve` for the lost response. No network calls or API keys are required.
 """
 
 from __future__ import annotations
 
-import asyncio
+import hashlib
 import importlib.metadata
+import json
+import logging
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import inngest
+import inngest.digital_ocean
 from inngest.experimental import mocked
 
 from replay_guard import (
@@ -19,6 +23,68 @@ from replay_guard import (
     DurableStepGuard,
     make_replay_safety_middleware,
 )
+
+
+def call_sdk(serve, run_id: str, steps: dict | None = None) -> dict:
+    """Send the SDK the request that the Inngest server sends. `steps` are the results it has saved so far."""
+    event = {"name": "billing/one", "data": {}, "id": "e1", "ts": 1}
+    body = {
+        "ctx": {"attempt": 0, "disable_immediate_execution": False, "run_id": run_id, "stack": {"stack": []}},
+        "event": event,
+        "events": [event],
+        "steps": steps or {},
+        "use_api": False,
+    }
+    http = {"method": "POST", "headers": {}, "path": "", "queryString": "fnId=shop-charge&stepId=step", "body": json.dumps(body)}
+    return serve({"http": http}, SimpleNamespace(api_host="http://127.0.0.1", function_name="/fn"))
+
+
+def lost_response(guard: DurableStepGuard | None) -> dict:
+    """The step ran, its HTTP response was lost, so the server sends the same request again."""
+    client = inngest.Inngest(app_id="shop", is_production=False, logger=logging.getLogger("demo.quiet"))
+    charges: list[str] = []
+
+    @client.create_function(fn_id="charge", trigger=inngest.TriggerEvent(event="billing/one"))
+    def charge(ctx: inngest.ContextSync) -> object:
+        def gateway() -> dict:
+            charges.append("alice")
+            return {"charge_id": f"ch_{len(charges)}"}
+
+        if guard is None:
+            return ctx.step.run("charge-alice", gateway)
+        return ctx.step.run("charge-alice", lambda: guard.run_once(ctx.run_id, "charge-alice", gateway))
+
+    serve = inngest.digital_ocean.serve(client, [charge])
+    replies = [call_sdk(serve, "run_42") for _ in range(2)]
+    return {"charges": len(charges), "codes": [r["statusCode"] for r in replies], "same_reply": replies[0]["body"] == replies[1]["body"]}
+
+
+def strict_on_real_handler() -> dict:
+    """A sync function reuses a step ID. The real handler must run the first step, then stop and ask for no retry."""
+    client = inngest.Inngest(
+        app_id="shop",
+        is_production=False,
+        logger=logging.getLogger("demo.quiet"),
+        middleware=[make_replay_safety_middleware(mode="strict")],
+    )
+
+    @client.create_function(fn_id="charge", trigger=inngest.TriggerEvent(event="billing/one"))
+    def charge(ctx: inngest.ContextSync) -> None:
+        for user in ("alice", "bob"):
+            ctx.step.run("charge", lambda name=user: charged.append(name))
+
+    charged: list[str] = []
+    serve = inngest.digital_ocean.serve(client, [charge])
+    first = call_sdk(serve, "run_43")
+    second = call_sdk(serve, "run_43", {hashlib.sha1(b"charge").hexdigest(): {"data": None}})
+    headers = {k.lower(): v for k, v in second["headers"].items()}
+    return {
+        "first_code": first["statusCode"],
+        "code": second["statusCode"],
+        "no_retry": headers.get("x-inngest-no-retry"),
+        "body": str(second["body"]),
+        "charged": charged,
+    }
 
 
 def run_demo(tmp_dir: Path) -> dict:
@@ -87,34 +153,19 @@ def run_demo(tmp_dir: Path) -> dict:
 
     fixed_res = mocked.trigger(fixed_fn, inngest.Event(name="billing/batch", data={}), fixed_client)
 
-    # 4. Lost step response / worker crash after side effect -> DurableStepGuard runs side effect once
-    step_guard = DurableStepGuard(tmp_dir / "steps.db")
-    unguarded_charges = 0
-    guarded_step_charges = 0
-
-    def unguarded_write():
-        nonlocal unguarded_charges
-        unguarded_charges += 1
-        return {"charge_id": f"ch_{unguarded_charges}"}
-
-    def guarded_write():
-        nonlocal guarded_step_charges
-        guarded_step_charges += 1
-        return {"charge_id": f"ch_{guarded_step_charges}"}
-
-    # Simulate attempt 1 (HTTP response dropped before Inngest checkpoint) + attempt 2 replay
-    unguarded_write()
-    unguarded_write()
-    r1 = step_guard.run_once("run_42", "charge-alice", guarded_write)
-    r2 = step_guard.run_once("run_42", "charge-alice", guarded_write)
+    # 4. Lost step response: the real SDK handler gets the same request twice
+    unguarded = lost_response(None)
+    guarded_step = lost_response(DurableStepGuard(tmp_dir / "steps.db"))
 
     # 5. Deterministic Event.id stamping via Middleware.before_send_events
-    mw_inst = strict_mw(guarded_client, None)
+    #    built only from the fields you name; an event type you did not list is left alone
+    mw_inst = make_replay_safety_middleware(event_id_fields={"billing/invoice": ("invoice_id",)})(guarded_client, None)
     ev1 = inngest.Event(name="billing/invoice", data={"invoice_id": "inv_9", "cents": 1200})
-    ev2 = inngest.Event(name="billing/invoice", data={"cents": 1200, "invoice_id": "inv_9"})
+    ev2 = inngest.Event(name="billing/invoice", data={"invoice_id": "inv_9", "cents": 1200, "sent_at": "retry"})
+    topup = inngest.Event(name="wallet/topup", data={"amount": 10})
     default_id = ev1.id
-    asyncio.run(mw_inst.before_send_events([ev1]))
-    asyncio.run(mw_inst.before_send_events([ev2]))
+    mw_inst.before_send_events([ev1])
+    mw_inst.before_send_events([ev2, topup])
 
     return {
         "sdk_version": importlib.metadata.version("inngest"),
@@ -124,15 +175,17 @@ def run_demo(tmp_dir: Path) -> dict:
         "guarded_status": str(guarded_res.status),
         "guarded_error": str(guarded_res.error),
         "guarded_diags": len(diags),
+        "guarded_charged": guarded_charged,
+        "strict_handler": strict_on_real_handler(),
         "fixed_status": str(fixed_res.status),
         "fixed_charged": sorted(fixed_charged),
         "fixed_output": fixed_res.output,
-        "unguarded_charges": unguarded_charges,
-        "guarded_step_charges": guarded_step_charges,
-        "guarded_step_match": r1 == r2,
+        "unguarded": unguarded,
+        "guarded_step": guarded_step,
         "default_event_id": default_id,
         "stamped_ids_equal": bool(ev1.id) and ev1.id == ev2.id,
         "stamped_event_id": ev1.id,
+        "unlisted_event_id": topup.id,
     }
 
 
@@ -141,7 +194,7 @@ if __name__ == "__main__":
         r = run_demo(Path(tmp))
     print(f"inngest {r['sdk_version']}, mocked.trigger + Middleware\n")
     print(f"SDK alone (reused step_id)       status={r['plain_status']}, charged={r['plain_charged']}, output={r['plain_output']}")
-    print(f"With ReplaySafetyMiddleware      status={r['guarded_status']}, caught reused step_id ({r['guarded_diags']} diagnostic)")
+    print(f"With ReplaySafetyMiddleware      status={r['guarded_status']}, charged={r['guarded_charged']}, stopped before the second charge")
     print(f"Fixed entity-scoped step_id      status={r['fixed_status']}, charged={r['fixed_charged']}, output={r['fixed_output']}")
-    print(f"Lost step response replay        unguarded={r['unguarded_charges']} charges vs DurableStepGuard={r['guarded_step_charges']} charge (cached={r['guarded_step_match']})")
-    print(f"Event.id before_send_events      default={r['default_event_id']!r} -> stamped={r['stamped_event_id']!r} (deterministic={r['stamped_ids_equal']})")
+    print(f"Lost response, same request x2   SDK alone={r['unguarded']['charges']} charges, with DurableStepGuard={r['guarded_step']['charges']} charge (same reply={r['guarded_step']['same_reply']})")
+    print(f"Event.id before_send_events      default={r['default_event_id']!r} -> stamped={r['stamped_event_id']!r} (same for a resend={r['stamped_ids_equal']})")
